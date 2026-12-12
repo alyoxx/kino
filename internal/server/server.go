@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,6 +82,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/register", s.handleAuthRegister)
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("GET /api/catalog", s.handlePublicCatalog)
+	mux.HandleFunc("GET /api/discover/tvmaze", s.handleDiscoverTVMaze)
+	mux.HandleFunc("GET /api/discover/tvmaze/{id}", s.handleDiscoverTVMazeShow)
 	mux.HandleFunc("GET /api/artwork/generated/{file}", s.handleGeneratedArtwork)
 	mux.HandleFunc("GET /api/artwork/sidecar", s.handleSidecarArtwork)
 
@@ -672,6 +675,26 @@ func (s *Server) handlePublicCatalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
+func (s *Server) handleDiscoverTVMaze(w http.ResponseWriter, r *http.Request) {
+	feed := s.meta.FetchTVMazeHomeDiscovery(r.Context())
+	writeJSON(w, http.StatusOK, feed)
+}
+
+func (s *Server) handleDiscoverTVMazeShow(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(r.PathValue("id"))
+	showID, err := strconv.Atoi(rawID)
+	if err != nil || showID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid show id")
+		return
+	}
+	details, err := s.meta.FetchTVMazeShowDetails(r.Context(), showID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "show not found on TVmaze")
+		return
+	}
+	writeJSON(w, http.StatusOK, details)
+}
+
 func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username    string `json:"username"`
@@ -890,7 +913,13 @@ func (s *Server) handleMetadataApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
+	claims := auth.FromContext(r.Context())
+	item, err := s.store.GetMediaByID(req.MediaID, claims.UserID)
+	if err != nil || item == nil {
+		writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
 }
 
 func securityHeaders(next http.Handler) http.Handler {

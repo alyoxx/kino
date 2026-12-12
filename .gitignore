@@ -6,5 +6,6 @@ build/
 coverage/
 .DS_Store
 *.log
+.kino-build/
 .env*
 !.env.example

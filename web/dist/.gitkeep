@@ -1,0 +1,1 @@
+# Placeholder so Go //go:embed all:dist succeeds before Vite build runs.

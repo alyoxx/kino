@@ -468,3 +468,436 @@ func stripHTML(s string) string {
 	}
 	return strings.TrimSpace(b.String())
 }
+
+type TVMazeDiscoverItem struct {
+	ID           string   `json:"id"`
+	TVMazeID     int      `json:"tvmaze_id"`
+	Title        string   `json:"title"`
+	Overview     string   `json:"overview"`
+	Year         int      `json:"year,omitempty"`
+	Premiered    string   `json:"premiered,omitempty"`
+	Rating       *float64 `json:"rating,omitempty"`
+	Weight       int      `json:"weight"`
+	Status       string   `json:"status"`
+	Runtime      int      `json:"runtime"`
+	Network      string   `json:"network"`
+	Genres       string   `json:"genres"`
+	PosterURL    string   `json:"poster_url"`
+	BackdropURL  string   `json:"backdrop_url"`
+	OfficialSite string   `json:"official_site,omitempty"`
+}
+
+type TVMazeHomeFeed struct {
+	Source      string               `json:"source"`
+	FetchedAt   int64                `json:"fetched_at"`
+	Recent      []TVMazeDiscoverItem `json:"recent"`
+	TopRated    []TVMazeDiscoverItem `json:"top_rated"`
+	TopTrending []TVMazeDiscoverItem `json:"top_trending"`
+}
+
+type TVMazeEpisode struct {
+	ID      int      `json:"id"`
+	Name    string   `json:"name"`
+	Season  int      `json:"season"`
+	Number  int      `json:"number"`
+	Airdate string   `json:"airdate"`
+	Runtime int      `json:"runtime"`
+	Rating  *float64 `json:"rating,omitempty"`
+	Image   string   `json:"image"`
+	Summary string   `json:"summary"`
+}
+
+type TVMazeCastMember struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	Character string `json:"character"`
+	Image     string `json:"image"`
+}
+
+type TVMazeShowDetails struct {
+	Show     TVMazeDiscoverItem `json:"show"`
+	Episodes []TVMazeEpisode    `json:"episodes"`
+	Cast     []TVMazeCastMember `json:"cast"`
+}
+
+type tvMazeRawShow struct {
+	ID             int      `json:"id"`
+	URL            string   `json:"url"`
+	Name           string   `json:"name"`
+	Type           string   `json:"type"`
+	Genres         []string `json:"genres"`
+	Status         string   `json:"status"`
+	Runtime        int      `json:"runtime"`
+	AverageRuntime int      `json:"averageRuntime"`
+	Premiered      string   `json:"premiered"`
+	OfficialSite   string   `json:"officialSite"`
+	Rating         struct {
+		Average *float64 `json:"average"`
+	} `json:"rating"`
+	Weight  int `json:"weight"`
+	Network *struct {
+		Name string `json:"name"`
+	} `json:"network"`
+	WebChannel *struct {
+		Name string `json:"name"`
+	} `json:"webChannel"`
+	Image *struct {
+		Medium   string `json:"medium"`
+		Original string `json:"original"`
+	} `json:"image"`
+	Summary string `json:"summary"`
+}
+
+var (
+	tvMazeCacheMu     sync.RWMutex
+	tvMazeHomeCache   *TVMazeHomeFeed
+	tvMazeDetailCache = make(map[int]struct {
+		fetchedAt int64
+		payload   TVMazeShowDetails
+	})
+)
+
+func mapTVMazeShow(s tvMazeRawShow) TVMazeDiscoverItem {
+	summary := stripHTML(s.Summary)
+	if summary == "" {
+		summary = "Acclaimed series indexed live from TVmaze."
+	}
+	poster := ""
+	if s.Image != nil {
+		if s.Image.Original != "" {
+			poster = s.Image.Original
+		} else {
+			poster = s.Image.Medium
+		}
+	}
+	year := 0
+	if len(s.Premiered) >= 4 {
+		year, _ = strconv.Atoi(s.Premiered[:4])
+	}
+	runtime := s.AverageRuntime
+	if runtime == 0 {
+		runtime = s.Runtime
+	}
+	if runtime == 0 {
+		runtime = 45
+	}
+	network := "TVmaze"
+	if s.WebChannel != nil && s.WebChannel.Name != "" {
+		network = s.WebChannel.Name
+	} else if s.Network != nil && s.Network.Name != "" {
+		network = s.Network.Name
+	}
+	genres := "Drama"
+	if len(s.Genres) > 0 {
+		limit := len(s.Genres)
+		if limit > 3 {
+			limit = 3
+		}
+		genres = strings.Join(s.Genres[:limit], " · ")
+	}
+	status := s.Status
+	if status == "" {
+		status = "Series"
+	}
+	site := s.OfficialSite
+	if site == "" {
+		site = s.URL
+	}
+	return TVMazeDiscoverItem{
+		ID:           fmt.Sprintf("tvmaze-%d", s.ID),
+		TVMazeID:     s.ID,
+		Title:        s.Name,
+		Overview:     summary,
+		Year:         year,
+		Premiered:    s.Premiered,
+		Rating:       s.Rating.Average,
+		Weight:       s.Weight,
+		Status:       status,
+		Runtime:      runtime,
+		Network:      network,
+		Genres:       genres,
+		PosterURL:    poster,
+		BackdropURL:  poster,
+		OfficialSite: site,
+	}
+}
+
+func (c *Client) FetchTVMazeHomeDiscovery(ctx context.Context) TVMazeHomeFeed {
+	now := time.Now().UnixMilli()
+	tvMazeCacheMu.RLock()
+	if tvMazeHomeCache != nil && now-tvMazeHomeCache.FetchedAt < 15*60*1000 {
+		cached := *tvMazeHomeCache
+		tvMazeCacheMu.RUnlock()
+		return cached
+	}
+	tvMazeCacheMu.RUnlock()
+
+	pages := []int{0, 1, 180, 220, 260, 290, 310, 330, 355}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	byID := make(map[int]tvMazeRawShow)
+
+	for _, page := range pages {
+		wg.Add(1)
+		go func(pg int) {
+			defer wg.Done()
+			reqCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("https://api.tvmaze.com/shows?page=%d", pg), nil)
+			if err != nil {
+				return
+			}
+			resp, err := c.http.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return
+			}
+			var shows []tvMazeRawShow
+			if json.NewDecoder(resp.Body).Decode(&shows) != nil {
+				return
+			}
+			mu.Lock()
+			for _, s := range shows {
+				if s.ID > 0 && s.Image != nil && s.Image.Original != "" && s.Type == "Scripted" {
+					byID[s.ID] = s
+				}
+			}
+			mu.Unlock()
+		}(page)
+	}
+	wg.Wait()
+
+	if len(byID) == 0 {
+		tvMazeCacheMu.RLock()
+		if tvMazeHomeCache != nil {
+			cached := *tvMazeHomeCache
+			tvMazeCacheMu.RUnlock()
+			return cached
+		}
+		tvMazeCacheMu.RUnlock()
+		return TVMazeHomeFeed{
+			Source:      "tvmaze",
+			FetchedAt:   now,
+			Recent:      []TVMazeDiscoverItem{},
+			TopRated:    []TVMazeDiscoverItem{},
+			TopTrending: []TVMazeDiscoverItem{},
+		}
+	}
+
+	all := make([]tvMazeRawShow, 0, len(byID))
+	for _, s := range byID {
+		all = append(all, s)
+	}
+
+	ratingOf := func(s tvMazeRawShow, def float64) float64 {
+		if s.Rating.Average != nil {
+			return *s.Rating.Average
+		}
+		return def
+	}
+
+	var recentRaw []tvMazeRawShow
+	for _, s := range all {
+		if s.Premiered >= "2024-01-01" && s.Weight >= 82 {
+			recentRaw = append(recentRaw, s)
+		}
+	}
+	sort.Slice(recentRaw, func(i, j int) bool {
+		si := ratingOf(recentRaw[i], 6.8)*10 + float64(recentRaw[i].Weight)
+		sj := ratingOf(recentRaw[j], 6.8)*10 + float64(recentRaw[j].Weight)
+		return si > sj
+	})
+	if len(recentRaw) > 14 {
+		recentRaw = recentRaw[:14]
+	}
+
+	var topRatedRaw []tvMazeRawShow
+	for _, s := range all {
+		if ratingOf(s, 0) >= 8.2 && s.Weight >= 85 {
+			topRatedRaw = append(topRatedRaw, s)
+		}
+	}
+	sort.Slice(topRatedRaw, func(i, j int) bool {
+		return ratingOf(topRatedRaw[i], 0) > ratingOf(topRatedRaw[j], 0)
+	})
+	if len(topRatedRaw) > 14 {
+		topRatedRaw = topRatedRaw[:14]
+	}
+
+	var trendingRaw []tvMazeRawShow
+	for _, s := range all {
+		if s.Weight >= 94 && ratingOf(s, 0) >= 7.5 {
+			trendingRaw = append(trendingRaw, s)
+		}
+	}
+	sort.Slice(trendingRaw, func(i, j int) bool {
+		bi := 0.0
+		if trendingRaw[i].Premiered >= "2020-01-01" || trendingRaw[i].Status == "Running" {
+			bi = 14
+		}
+		bj := 0.0
+		if trendingRaw[j].Premiered >= "2020-01-01" || trendingRaw[j].Status == "Running" {
+			bj = 14
+		}
+		si := float64(trendingRaw[i].Weight) + ratingOf(trendingRaw[i], 0)*6 + bi
+		sj := float64(trendingRaw[j].Weight) + ratingOf(trendingRaw[j], 0)*6 + bj
+		return si > sj
+	})
+	if len(trendingRaw) > 10 {
+		trendingRaw = trendingRaw[:10]
+	}
+
+	feed := TVMazeHomeFeed{
+		Source:      "tvmaze",
+		FetchedAt:   now,
+		Recent:      make([]TVMazeDiscoverItem, 0, len(recentRaw)),
+		TopRated:    make([]TVMazeDiscoverItem, 0, len(topRatedRaw)),
+		TopTrending: make([]TVMazeDiscoverItem, 0, len(trendingRaw)),
+	}
+	for _, s := range recentRaw {
+		feed.Recent = append(feed.Recent, mapTVMazeShow(s))
+	}
+	for _, s := range topRatedRaw {
+		feed.TopRated = append(feed.TopRated, mapTVMazeShow(s))
+	}
+	for _, s := range trendingRaw {
+		feed.TopTrending = append(feed.TopTrending, mapTVMazeShow(s))
+	}
+
+	tvMazeCacheMu.Lock()
+	tvMazeHomeCache = &feed
+	tvMazeCacheMu.Unlock()
+	return feed
+}
+
+func (c *Client) FetchTVMazeShowDetails(ctx context.Context, showID int) (*TVMazeShowDetails, error) {
+	if showID <= 0 {
+		return nil, errors.New("invalid show id")
+	}
+	now := time.Now().UnixMilli()
+	tvMazeCacheMu.RLock()
+	if cached, ok := tvMazeDetailCache[showID]; ok && now-cached.fetchedAt < 30*60*1000 {
+		p := cached.payload
+		tvMazeCacheMu.RUnlock()
+		return &p, nil
+	}
+	tvMazeCacheMu.RUnlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("https://api.tvmaze.com/shows/%d?embed[]=episodes&embed[]=cast", showID), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tvmaze returned %d", resp.StatusCode)
+	}
+
+	var raw struct {
+		tvMazeRawShow
+		Embedded struct {
+			Episodes []struct {
+				ID      int    `json:"id"`
+				Name    string `json:"name"`
+				Season  int    `json:"season"`
+				Number  int    `json:"number"`
+				Airdate string `json:"airdate"`
+				Runtime int    `json:"runtime"`
+				Rating  struct {
+					Average *float64 `json:"average"`
+				} `json:"rating"`
+				Image *struct {
+					Medium   string `json:"medium"`
+					Original string `json:"original"`
+				} `json:"image"`
+				Summary string `json:"summary"`
+			} `json:"episodes"`
+			Cast []struct {
+				Person *struct {
+					ID    int    `json:"id"`
+					Name  string `json:"name"`
+					Image *struct {
+						Medium string `json:"medium"`
+					} `json:"image"`
+				} `json:"person"`
+				Character *struct {
+					Name string `json:"name"`
+				} `json:"character"`
+			} `json:"cast"`
+		} `json:"_embedded"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+
+	details := TVMazeShowDetails{
+		Show:     mapTVMazeShow(raw.tvMazeRawShow),
+		Episodes: make([]TVMazeEpisode, 0, len(raw.Embedded.Episodes)),
+		Cast:     make([]TVMazeCastMember, 0, 10),
+	}
+	for _, ep := range raw.Embedded.Episodes {
+		img := ""
+		if ep.Image != nil {
+			if ep.Image.Original != "" {
+				img = ep.Image.Original
+			} else {
+				img = ep.Image.Medium
+			}
+		}
+		rt := ep.Runtime
+		if rt == 0 {
+			rt = details.Show.Runtime
+		}
+		details.Episodes = append(details.Episodes, TVMazeEpisode{
+			ID:      ep.ID,
+			Name:    ep.Name,
+			Season:  ep.Season,
+			Number:  ep.Number,
+			Airdate: ep.Airdate,
+			Runtime: rt,
+			Rating:  ep.Rating.Average,
+			Image:   img,
+			Summary: stripHTML(ep.Summary),
+		})
+	}
+	for i, cItem := range raw.Embedded.Cast {
+		if i >= 10 {
+			break
+		}
+		var pid int
+		var pname, pimg, charName string
+		if cItem.Person != nil {
+			pid = cItem.Person.ID
+			pname = cItem.Person.Name
+			if cItem.Person.Image != nil {
+				pimg = cItem.Person.Image.Medium
+			}
+		}
+		if cItem.Character != nil {
+			charName = cItem.Character.Name
+		}
+		details.Cast = append(details.Cast, TVMazeCastMember{
+			ID:        pid,
+			Name:      pname,
+			Character: charName,
+			Image:     pimg,
+		})
+	}
+
+	tvMazeCacheMu.Lock()
+	tvMazeDetailCache[showID] = struct {
+		fetchedAt int64
+		payload   TVMazeShowDetails
+	}{fetchedAt: now, payload: details}
+	tvMazeCacheMu.Unlock()
+	return &details, nil
+}
+

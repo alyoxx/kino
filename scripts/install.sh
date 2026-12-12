@@ -5,9 +5,19 @@ REPO_OWNER="${KINO_REPO_OWNER:-alyoxx}"
 REPO_NAME="${KINO_REPO_NAME:-kino}"
 INSTALL_DIR="${KINO_INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="kino"
+NODE_FALLBACK_VERSION="v22.14.0"
+GO_FALLBACK_VERSION="1.23.6"
+KINO_TMP_DIR=""
 
 log() { printf "\033[1;35m[kino]\033[0m %s\n" "$1"; }
 err() { printf "\033[1;31m[error]\033[0m %s\n" "$1" >&2; exit 1; }
+
+cleanup() {
+  if [[ -n "${KINO_TMP_DIR:-}" && -d "${KINO_TMP_DIR}" ]]; then
+    rm -rf "${KINO_TMP_DIR}"
+  fi
+}
+trap cleanup EXIT
 
 detect_platform() {
   local raw_os raw_arch
@@ -21,8 +31,14 @@ detect_platform() {
   esac
 
   case "$raw_arch" in
-    x86_64|amd64) ARCH="amd64" ;;
-    arm64|aarch64) ARCH="arm64" ;;
+    x86_64|amd64)
+      ARCH="amd64"
+      NODE_ARCH="x64"
+      ;;
+    arm64|aarch64)
+      ARCH="arm64"
+      NODE_ARCH="arm64"
+      ;;
     *) err "Unsupported architecture: $raw_arch" ;;
   esac
 }
@@ -48,7 +64,7 @@ install_dependencies() {
     if [[ "$OS" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
       brew install cloudflared || true
     elif command -v apt-get >/dev/null 2>&1; then
-      sudo mkdir -p --mode=0755 /usr/share/keyrings
+      sudo mkdir -p --mode=0755 /usr/share/keyrings || true
       curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null || true
       echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null || true
       sudo apt-get update -qq && sudo apt-get install -y -qq cloudflared || true
@@ -61,6 +77,13 @@ install_dependencies() {
 install_binary() {
   local src_bin="$1"
   chmod 0755 "$src_bin"
+  if [[ ! -d "$INSTALL_DIR" ]]; then
+    if mkdir -p "$INSTALL_DIR" 2>/dev/null; then
+      :
+    else
+      sudo mkdir -p "$INSTALL_DIR"
+    fi
+  fi
   if [[ -w "$INSTALL_DIR" ]]; then
     mv "$src_bin" "${INSTALL_DIR}/${BINARY_NAME}"
   else
@@ -68,46 +91,80 @@ install_binary() {
   fi
 }
 
-build_from_source() {
-  local tmp_dir="$1"
-  local repo_url="https://github.com/${REPO_OWNER}/${REPO_NAME}.git"
-
-  if ! command -v git >/dev/null 2>&1; then
-    if command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get update -qq && sudo apt-get install -y -qq git
-    elif [[ "$OS" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
-      brew install git
-    else
-      err "git is required to build Kino from source."
-    fi
-  fi
-
+node_version_ok() {
   if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-    log "Node.js / npm not found. Installing..."
-    if [[ "$OS" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
-      brew install node
-    elif command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get update -qq && sudo apt-get install -y -qq nodejs npm
-    else
-      err "Node.js 20+ and npm are required to build the Kino web UI."
-    fi
+    return 1
+  fi
+  local ver major minor
+  ver="$(node -v 2>/dev/null | sed 's/^v//')"
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  minor="${minor%%.*}"
+  if [[ -z "$major" || -z "$minor" ]]; then
+    return 1
+  fi
+  if (( major == 20 && minor >= 19 )) || (( major == 22 && minor >= 12 )) || (( major >= 23 )); then
+    return 0
+  fi
+  return 1
+}
+
+ensure_node() {
+  if node_version_ok; then
+    return 0
+  fi
+  log "Downloading portable Node.js ${NODE_FALLBACK_VERSION} (${OS}-${NODE_ARCH})..."
+  local node_slug="node-${NODE_FALLBACK_VERSION}-${OS}-${NODE_ARCH}"
+  local node_tar="${node_slug}.tar.gz"
+  curl -fsSL "https://nodejs.org/dist/${NODE_FALLBACK_VERSION}/${node_tar}" -o "${KINO_TMP_DIR}/${node_tar}"
+  tar -C "$KINO_TMP_DIR" -xzf "${KINO_TMP_DIR}/${node_tar}"
+  export PATH="${KINO_TMP_DIR}/${node_slug}/bin:${PATH}"
+}
+
+ensure_go() {
+  if command -v go >/dev/null 2>&1; then
+    return 0
+  fi
+  log "Go toolchain not found. Downloading portable Go ${GO_FALLBACK_VERSION}..."
+  local go_tar="go${GO_FALLBACK_VERSION}.${OS}-${ARCH}.tar.gz"
+  curl -fsSL "https://go.dev/dl/${go_tar}" -o "${KINO_TMP_DIR}/${go_tar}"
+  tar -C "$KINO_TMP_DIR" -xzf "${KINO_TMP_DIR}/${go_tar}"
+  export PATH="${KINO_TMP_DIR}/go/bin:${PATH}"
+}
+
+fetch_source() {
+  local src_dir="${KINO_TMP_DIR}/src"
+  local repo_url="https://github.com/${REPO_OWNER}/${REPO_NAME}.git"
+  local archive_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/archive/refs/heads/main.tar.gz"
+
+  if command -v git >/dev/null 2>&1; then
+    log "Cloning ${REPO_OWNER}/${REPO_NAME} (main)..."
+    git clone --depth 1 "$repo_url" "$src_dir"
+    return 0
   fi
 
-  if ! command -v go >/dev/null 2>&1; then
-    log "Go toolchain not found. Installing Go 1.23.6..."
-    local go_tar="go1.23.6.${OS}-${ARCH}.tar.gz"
-    curl -fsSL "https://go.dev/dl/${go_tar}" -o "${tmp_dir}/${go_tar}"
-    tar -C "$tmp_dir" -xzf "${tmp_dir}/${go_tar}"
-    export PATH="${tmp_dir}/go/bin:${PATH}"
-  fi
+  log "Downloading ${REPO_OWNER}/${REPO_NAME} source archive..."
+  mkdir -p "$src_dir"
+  curl -fsSL "$archive_url" -o "${KINO_TMP_DIR}/src.tar.gz"
+  tar -C "$src_dir" --strip-components=1 -xzf "${KINO_TMP_DIR}/src.tar.gz"
+}
 
-  log "Cloning ${REPO_OWNER}/${REPO_NAME} (main)..."
-  git clone --depth 1 "$repo_url" "${tmp_dir}/src"
+build_from_source() {
+  local src_dir="${KINO_TMP_DIR}/src"
+  local commit_hash="main"
+
+  ensure_node
+  ensure_go
+  fetch_source
 
   log "Building web frontend..."
   (
-    cd "${tmp_dir}/src"
-    npm ci --no-audit --no-fund
+    cd "$src_dir"
+    if [[ -f package-lock.json ]]; then
+      npm ci --no-audit --no-fund
+    else
+      npm install --no-audit --no-fund
+    fi
     npm run build
     rm -rf web/dist
     cp -r dist web/dist
@@ -115,23 +172,25 @@ build_from_source() {
 
   log "Compiling Kino static binary..."
   (
-    cd "${tmp_dir}/src"
-    local commit_hash
-    commit_hash="$(git rev-parse --short HEAD 2>/dev/null || echo 'main')"
+    cd "$src_dir"
+    if [[ ! -f go.sum ]]; then
+      go mod tidy
+    fi
+    if command -v git >/dev/null 2>&1 && [[ -d .git ]]; then
+      commit_hash="$(git rev-parse --short HEAD 2>/dev/null || echo 'main')"
+    fi
     CGO_ENABLED=0 go build -trimpath \
       -ldflags="-s -w -X github.com/${REPO_OWNER}/${REPO_NAME}/internal/config.Version=main -X github.com/${REPO_OWNER}/${REPO_NAME}/internal/config.Commit=${commit_hash}" \
-      -o "${tmp_dir}/${BINARY_NAME}" ./cmd/kino
+      -o "${KINO_TMP_DIR}/${BINARY_NAME}" ./cmd/kino
   )
 
-  install_binary "${tmp_dir}/${BINARY_NAME}"
+  install_binary "${KINO_TMP_DIR}/${BINARY_NAME}"
   log "Built and installed Kino from source to ${INSTALL_DIR}/${BINARY_NAME}"
 }
 
 download_and_verify() {
-  local api_url resp http_code body tag asset_name base_url tmp_dir expected actual
+  local api_url resp http_code body tag asset_name base_url expected actual
   api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
 
   log "Checking GitHub Releases for ${REPO_OWNER}/${REPO_NAME}..."
   resp="$(curl -sS -w "\n%{http_code}" "$api_url" || true)"
@@ -145,7 +204,7 @@ download_and_verify() {
 
   if [[ -z "$tag" ]]; then
     log "No published GitHub Release found yet (HTTP ${http_code}). Falling back to building directly from source..."
-    build_from_source "$tmp_dir"
+    build_from_source
     return
   fi
 
@@ -153,28 +212,29 @@ download_and_verify() {
   base_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}"
 
   log "Downloading ${asset_name} (${tag})..."
-  if ! curl -fsSL "${base_url}/${asset_name}" -o "${tmp_dir}/${BINARY_NAME}" || \
-     ! curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"; then
+  if ! curl -fsSL "${base_url}/${asset_name}" -o "${KINO_TMP_DIR}/${BINARY_NAME}" || \
+     ! curl -fsSL "${base_url}/checksums.txt" -o "${KINO_TMP_DIR}/checksums.txt"; then
     log "Release asset ${asset_name} unavailable. Building directly from source..."
-    build_from_source "$tmp_dir"
+    build_from_source
     return
   fi
 
-  expected="$(grep -E "[[:space:]]\*?${asset_name}$" "${tmp_dir}/checksums.txt" | awk '{print $1}')"
+  expected="$(grep -E "[[:space:]]\*?${asset_name}$" "${KINO_TMP_DIR}/checksums.txt" | awk '{print $1}')"
   [[ -n "$expected" ]] || err "Checksum missing for ${asset_name}."
 
   if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "${tmp_dir}/${BINARY_NAME}" | awk '{print $1}')"
+    actual="$(sha256sum "${KINO_TMP_DIR}/${BINARY_NAME}" | awk '{print $1}')"
   else
-    actual="$(shasum -a 256 "${tmp_dir}/${BINARY_NAME}" | awk '{print $1}')"
+    actual="$(shasum -a 256 "${KINO_TMP_DIR}/${BINARY_NAME}" | awk '{print $1}')"
   fi
 
   [[ "$actual" == "$expected" ]] || err "SHA256 verification failed! Expected ${expected}, got ${actual}."
-  install_binary "${tmp_dir}/${BINARY_NAME}"
+  install_binary "${KINO_TMP_DIR}/${BINARY_NAME}"
   log "Installed Kino ${tag} to ${INSTALL_DIR}/${BINARY_NAME}"
 }
 
 main() {
+  KINO_TMP_DIR="$(mktemp -d)"
   detect_platform
   install_dependencies
   download_and_verify

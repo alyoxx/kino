@@ -25,11 +25,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - name: Build embedded React frontend
         run: |
-          npm ci
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
           npm run build
           rm -rf web/dist
           cp -r dist web/dist
@@ -38,12 +41,16 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+          cache: false
 
       - name: Cross-compile static binaries
         env:
           VERSION: ${{ inputs.tag || github.ref_name }}
           COMMIT: ${{ github.sha }}
         run: |
+          if [ ! -f go.sum ]; then
+            go mod tidy
+          fi
           mkdir -p release-artifacts
           LDFLAGS="-s -w -X github.com/alyoxx/kino/internal/config.Version=${VERSION} -X github.com/alyoxx/kino/internal/config.Commit=${COMMIT}"
 

@@ -1,6 +1,8 @@
 node_modules/
 build/
-dist/
+/dist/
+/web/dist/*
+!/web/dist/.gitkeep
 coverage/
 .DS_Store
 *.log

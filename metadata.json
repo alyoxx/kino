@@ -1,0 +1,6 @@
+{
+  "name": "Kino",
+  "description": "Ultra-lightweight self-hosted media server with zero-overhead Direct Play, HLS transcoding, Cloudflare Tunnel integration, and Apple TV-inspired web UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

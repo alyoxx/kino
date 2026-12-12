@@ -15,12 +15,12 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/google/uuid"
-	"github.com/kino-media/kino/internal/config"
-	"github.com/kino-media/kino/internal/daemon"
-	"github.com/kino-media/kino/internal/db"
-	"github.com/kino-media/kino/internal/scanner"
-	"github.com/kino-media/kino/internal/tunnel"
-	"github.com/kino-media/kino/internal/updater"
+	"github.com/alyoxx/kino/internal/config"
+	"github.com/alyoxx/kino/internal/daemon"
+	"github.com/alyoxx/kino/internal/db"
+	"github.com/alyoxx/kino/internal/scanner"
+	"github.com/alyoxx/kino/internal/tunnel"
+	"github.com/alyoxx/kino/internal/updater"
 )
 
 type systemSnapshot struct {

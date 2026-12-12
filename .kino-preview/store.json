@@ -1,5 +1,15 @@
 {
-  "users": [],
+  "users": [
+    {
+      "id": "b0d84c28-1efb-489b-99be-f777946f094f",
+      "username": "admin",
+      "display_name": "Admin",
+      "role": "admin",
+      "password_hash": "0f0e646050e947a5dcce4b73d323ec95:eb634acdabe2da0bef625133c3d8dc4384ca148854336943e21c8a8486e51efb5fdf52063519d02403984e5228f5b06748f7f5521b0307a7152fe70e1a0d5c6c",
+      "avatar_color": "#f59e0b",
+      "created_at": 1797107012
+    }
+  ],
   "libraries": [
     {
       "id": "60097a42-5925-40a9-8e08-9a0f6da8f827",

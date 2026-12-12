@@ -39,7 +39,7 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: |
           mkdir -p release-artifacts
-          LDFLAGS="-s -w -X github.com/kino-media/kino/internal/config.Version=${VERSION} -X github.com/kino-media/kino/internal/config.Commit=${COMMIT}"
+          LDFLAGS="-s -w -X github.com/alyoxx/kino/internal/config.Version=${VERSION} -X github.com/alyoxx/kino/internal/config.Commit=${COMMIT}"
 
           for target in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64"; do
             set -- $target

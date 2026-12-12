@@ -14,7 +14,7 @@ var (
 	// Version is injected at build time via -ldflags.
 	Version   = "v1.0.0"
 	Commit    = "dev"
-	RepoOwner = "kino-media"
+	RepoOwner = "alyoxx"
 	RepoName  = "kino"
 )
 
@@ -30,8 +30,11 @@ type Config struct {
 	JWTSecret      string `json:"jwt_secret"`
 	TunnelToken    string `json:"tunnel_token,omitempty"`
 	AutoTunnel     bool   `json:"auto_tunnel"`
-	HardwareAccel  string `json:"hardware_accel"`
-	MaxTranscodes  int    `json:"max_transcodes"`
+	HardwareAccel  string   `json:"hardware_accel"`
+	MaxTranscodes  int      `json:"max_transcodes"`
+	TMDBAPIKey     string   `json:"tmdb_api_key,omitempty"`
+	MetadataSources []string `json:"metadata_sources"`
+	MetadataLang   string   `json:"metadata_lang"`
 }
 
 func DefaultDataDir() string {

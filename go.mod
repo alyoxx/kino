@@ -1,4 +1,4 @@
-module github.com/kino-media/kino
+module github.com/alyoxx/kino
 
 go 1.23.0
 

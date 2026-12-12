@@ -1,21 +1,33 @@
-import { Play, X } from 'lucide-react';
+import { Play, Plus, Check, X, Sparkles } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { MediaItem } from '../types';
 
 interface MediaModalProps {
   item: MediaItem;
+  inWatchlist: boolean;
+  isAdmin: boolean;
   onClose: () => void;
   onPlay: (item: MediaItem) => void;
+  onToggleWatchlist: (item: MediaItem) => void;
+  onMatchMetadata: (item: MediaItem) => void;
 }
 
-export function MediaModal({ item, onClose, onPlay }: MediaModalProps) {
+export function MediaModal({
+  item,
+  inWatchlist,
+  isAdmin,
+  onClose,
+  onPlay,
+  onToggleWatchlist,
+  onMatchMetadata,
+}: MediaModalProps) {
   const hasProgress = item.progress_sec > 2 && !item.completed;
   const mbps = item.bitrate > 0 ? (item.bitrate / 1_000_000).toFixed(1) : '1.2';
   const sizeMB = item.file_size > 0 ? (item.file_size / (1024 * 1024)).toFixed(1) : '—';
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-4 md:p-8"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 md:p-8"
       onClick={onClose}
     >
       <motion.div
@@ -23,7 +35,7 @@ export function MediaModal({ item, onClose, onPlay }: MediaModalProps) {
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-3xl rounded-2xl overflow-hidden bg-[#101116] border border-white/10 shadow-2xl"
+        className="relative w-full max-w-3xl rounded-2xl overflow-hidden bg-[#0D0E14] border border-white/15 shadow-2xl"
       >
         <div className="relative h-64 sm:h-80 w-full overflow-hidden bg-zinc-900">
           {item.backdrop_url && (
@@ -34,7 +46,7 @@ export function MediaModal({ item, onClose, onPlay }: MediaModalProps) {
               className="w-full h-full object-cover"
             />
           )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#101116] via-[#101116]/40 to-black/30" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0D0E14] via-[#0D0E14]/45 to-black/35" />
 
           <button
             type="button"
@@ -82,17 +94,39 @@ export function MediaModal({ item, onClose, onPlay }: MediaModalProps) {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <button
-              type="button"
-              onClick={() => onPlay(item)}
-              className="inline-flex items-center gap-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-sm px-6 py-3 transition-colors cursor-pointer"
-            >
-              <Play className="w-4 h-4 fill-zinc-950" />
-              <span>{hasProgress ? 'Resume Playback' : 'Play Now'}</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => onPlay(item)}
+                className="inline-flex items-center gap-2 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs px-6 py-2.5 transition-all cursor-pointer shadow-lg shadow-rose-950/30"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" />
+                <span>{hasProgress ? 'Resume Playback' : 'Play Now'}</span>
+              </button>
 
-            <span className="text-xs font-mono text-zinc-400 truncate max-w-xs">
+              <button
+                type="button"
+                onClick={() => onToggleWatchlist(item)}
+                className="inline-flex items-center gap-2 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-white font-medium text-xs px-4 py-2.5 transition-all cursor-pointer"
+              >
+                {inWatchlist ? <Check className="w-3.5 h-3.5 text-rose-400" /> : <Plus className="w-3.5 h-3.5" />}
+                <span>{inWatchlist ? 'In My List' : 'Add to List'}</span>
+              </button>
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => onMatchMetadata(item)}
+                  className="inline-flex items-center gap-2 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-zinc-200 font-medium text-xs px-4 py-2.5 transition-all cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Edit / Match Metadata</span>
+                </button>
+              )}
+            </div>
+
+            <span className="text-xs font-mono text-zinc-500 truncate max-w-[200px]">
               {item.original_title || item.file_path.split('/').pop()}
             </span>
           </div>

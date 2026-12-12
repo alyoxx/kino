@@ -34,7 +34,7 @@ Direct Play first. Instant Cloudflare Tunnels. Apple TV-grade web experience.
 Install Kino, dependencies, and the auto-starting background daemon in a single command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kino-media/kino/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alyoxx/kino/main/scripts/install.sh | bash
 ```
 
 Once installed, open **`http://localhost:8096`** to claim your administrator account, or launch the interactive terminal dashboard:
@@ -69,7 +69,7 @@ kino
 Requirements: **Go 1.23+**, **Node.js 20+**, and **ffmpeg / ffprobe**.
 
 ```bash
-git clone https://github.com/kino-media/kino.git
+git clone https://github.com/alyoxx/kino.git
 cd kino
 make build
 ./kino

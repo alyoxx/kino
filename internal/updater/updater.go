@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kino-media/kino/internal/config"
-	"github.com/kino-media/kino/internal/daemon"
+	"github.com/alyoxx/kino/internal/config"
+	"github.com/alyoxx/kino/internal/daemon"
 )
 
 type ReleaseInfo struct {

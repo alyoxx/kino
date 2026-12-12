@@ -14,15 +14,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/kino-media/kino/internal/auth"
-	"github.com/kino-media/kino/internal/config"
-	"github.com/kino-media/kino/internal/daemon"
-	"github.com/kino-media/kino/internal/db"
-	"github.com/kino-media/kino/internal/playback"
-	"github.com/kino-media/kino/internal/scanner"
-	"github.com/kino-media/kino/internal/tunnel"
-	"github.com/kino-media/kino/internal/updater"
-	"github.com/kino-media/kino/web"
+	"github.com/alyoxx/kino/internal/auth"
+	"github.com/alyoxx/kino/internal/config"
+	"github.com/alyoxx/kino/internal/daemon"
+	"github.com/alyoxx/kino/internal/db"
+	"github.com/alyoxx/kino/internal/metadata"
+	"github.com/alyoxx/kino/internal/playback"
+	"github.com/alyoxx/kino/internal/scanner"
+	"github.com/alyoxx/kino/internal/tunnel"
+	"github.com/alyoxx/kino/internal/updater"
+	"github.com/alyoxx/kino/web"
 )
 
 type Server struct {
@@ -31,6 +32,7 @@ type Server struct {
 	scanner   *scanner.Scanner
 	engine    *playback.Engine
 	tunnel    *tunnel.Manager
+	meta      *metadata.Client
 	startedAt time.Time
 	httpSrv   *http.Server
 }
@@ -42,6 +44,7 @@ func New(cfg *config.Config, store *db.Store, sc *scanner.Scanner, eng *playback
 		scanner:   sc,
 		engine:    eng,
 		tunnel:    tm,
+		meta:      metadata.NewClient(),
 		startedAt: time.Now(),
 	}
 
@@ -75,7 +78,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	mux.HandleFunc("POST /api/auth/register", s.handleAuthRegister)
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("GET /api/catalog", s.handlePublicCatalog)
 	mux.HandleFunc("GET /api/artwork/generated/{file}", s.handleGeneratedArtwork)
 	mux.HandleFunc("GET /api/artwork/sidecar", s.handleSidecarArtwork)
 
@@ -89,14 +94,25 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.Handle("GET /api/auth/me", authed(s.handleMe))
 	mux.Handle("POST /api/auth/users", adminOnly(s.handleCreateUser))
+	mux.Handle("GET /api/users", adminOnly(s.handleListUsers))
+	mux.Handle("PATCH /api/users/{id}/role", adminOnly(s.handleUpdateUserRole))
+	mux.Handle("DELETE /api/users/{id}", adminOnly(s.handleDeleteUser))
 
 	mux.Handle("GET /api/media", authed(s.handleListMedia))
 	mux.Handle("GET /api/media/{id}", authed(s.handleGetMedia))
+	mux.Handle("GET /api/watchlist", authed(s.handleListWatchlist))
+	mux.Handle("POST /api/watchlist/{id}", authed(s.handleToggleWatchlist))
 
 	mux.Handle("GET /api/libraries", authed(s.handleListLibraries))
 	mux.Handle("POST /api/libraries", adminOnly(s.handleAddLibrary))
 	mux.Handle("DELETE /api/libraries/{id}", adminOnly(s.handleDeleteLibrary))
 	mux.Handle("POST /api/libraries/scan", adminOnly(s.handleScanLibraries))
+
+	mux.Handle("GET /api/settings/metadata", adminOnly(s.handleGetMetadataSettings))
+	mux.Handle("POST /api/settings/metadata", adminOnly(s.handleSaveMetadataSettings))
+	mux.Handle("POST /api/settings/tmdb/verify", adminOnly(s.handleVerifyTMDB))
+	mux.Handle("POST /api/metadata/search", adminOnly(s.handleMetadataSearch))
+	mux.Handle("POST /api/metadata/apply", adminOnly(s.handleMetadataApply))
 
 	mux.Handle("POST /api/playback/negotiate", authed(s.handleNegotiate))
 	mux.Handle("GET /api/stream/{id}", authed(s.handleDirectPlay))
@@ -107,6 +123,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/progress", authed(s.handleSaveProgress))
 
 	mux.Handle("GET /api/system/status", authed(s.handleSystemStatus))
+	mux.Handle("DELETE /api/streams/{id}", adminOnly(s.handleTerminateStream))
 	mux.Handle("POST /api/tunnel/enable", adminOnly(s.handleTunnelEnable))
 	mux.Handle("POST /api/tunnel/disable", adminOnly(s.handleTunnelDisable))
 	mux.Handle("GET /api/system/update", adminOnly(s.handleUpdateCheck))
@@ -641,6 +658,239 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePublicCatalog(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListMediaForUser("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []db.MediaItem{}
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Password    string `json:"password"`
+		AvatarColor string `json:"avatar_color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid payload")
+		return
+	}
+	req.Username = strings.TrimSpace(strings.ToLower(req.Username))
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if req.Username == "" || req.DisplayName == "" {
+		writeError(w, http.StatusBadRequest, "username and display name are required")
+		return
+	}
+	if req.AvatarColor == "" {
+		req.AvatarColor = "#e11d48"
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u := db.User{
+		ID:           uuid.NewString(),
+		Username:     req.Username,
+		DisplayName:  req.DisplayName,
+		Role:         "member",
+		PasswordHash: hash,
+		AvatarColor:  req.AvatarColor,
+		CreatedAt:    time.Now().Unix(),
+	}
+	if err := s.store.CreateUser(u); err != nil {
+		writeError(w, http.StatusConflict, "username is already taken")
+		return
+	}
+	tok, err := auth.SignToken(auth.Claims{
+		UserID:      u.ID,
+		Username:    u.Username,
+		DisplayName: u.DisplayName,
+		Role:        u.Role,
+	}, s.cfg.JWTSecret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "token error")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "user": u})
+}
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListUsers()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid payload")
+		return
+	}
+	if req.Role != "admin" && req.Role != "member" && req.Role != "guest" {
+		writeError(w, http.StatusBadRequest, "invalid role")
+		return
+	}
+	if err := s.store.UpdateUserRole(r.PathValue("id"), req.Role); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	claims := auth.FromContext(r.Context())
+	targetID := r.PathValue("id")
+	if claims.UserID == targetID {
+		writeError(w, http.StatusBadRequest, "cannot delete your own active account")
+		return
+	}
+	if err := s.store.DeleteUser(targetID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListWatchlist(w http.ResponseWriter, r *http.Request) {
+	claims := auth.FromContext(r.Context())
+	ids, err := s.store.ListWatchlistIDs(claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	writeJSON(w, http.StatusOK, ids)
+}
+
+func (s *Server) handleToggleWatchlist(w http.ResponseWriter, r *http.Request) {
+	claims := auth.FromContext(r.Context())
+	added, err := s.store.ToggleWatchlist(claims.UserID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"in_watchlist": added})
+}
+
+func (s *Server) handleTerminateStream(w http.ResponseWriter, r *http.Request) {
+	_ = s.store.RemoveActiveStream(r.PathValue("id"))
+	writeJSON(w, http.StatusOK, map[string]bool{"terminated": true})
+}
+
+func (s *Server) handleGetMetadataSettings(w http.ResponseWriter, r *http.Request) {
+	sources := s.cfg.MetadataSources
+	if len(sources) == 0 {
+		sources = metadata.DefaultSources
+	}
+	masked := ""
+	if len(s.cfg.TMDBAPIKey) > 4 {
+		masked = "••••" + s.cfg.TMDBAPIKey[len(s.cfg.TMDBAPIKey)-4:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tmdb_configured": s.cfg.TMDBAPIKey != "",
+		"tmdb_masked":     masked,
+		"enabled_sources": sources,
+		"preferred_lang":  s.cfg.MetadataLang,
+	})
+}
+
+func (s *Server) handleSaveMetadataSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TMDBKey        *string  `json:"tmdb_key"`
+		EnabledSources []string `json:"enabled_sources"`
+		PreferredLang  string   `json:"preferred_lang"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid payload")
+		return
+	}
+	if req.TMDBKey != nil {
+		s.cfg.TMDBAPIKey = strings.TrimSpace(*req.TMDBKey)
+	}
+	if len(req.EnabledSources) > 0 {
+		s.cfg.MetadataSources = req.EnabledSources
+	}
+	if req.PreferredLang != "" {
+		s.cfg.MetadataLang = req.PreferredLang
+	}
+	if err := s.cfg.Save(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.handleGetMetadataSettings(w, r)
+}
+
+func (s *Server) handleVerifyTMDB(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TMDBKey string `json:"tmdb_key"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	key := strings.TrimSpace(req.TMDBKey)
+	if key == "" {
+		key = s.cfg.TMDBAPIKey
+	}
+	if err := s.meta.VerifyTMDB(r.Context(), key); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"valid": true})
+}
+
+func (s *Server) handleMetadataSearch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query     string `json:"query"`
+		MediaType string `json:"media_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Query) == "" {
+		writeError(w, http.StatusBadRequest, "query is required")
+		return
+	}
+	res := s.meta.SearchAll(r.Context(), req.Query, req.MediaType, metadata.ProviderConfig{
+		TMDBKey:        s.cfg.TMDBAPIKey,
+		EnabledSources: s.cfg.MetadataSources,
+		PreferredLang:  s.cfg.MetadataLang,
+	})
+	if res == nil {
+		res = []metadata.SearchResult{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMetadataApply(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MediaID     string `json:"media_id"`
+		Title       string `json:"title"`
+		Overview    string `json:"overview"`
+		PosterURL   string `json:"poster_url"`
+		BackdropURL string `json:"backdrop_url"`
+		Genres      string `json:"genres"`
+		Year        int    `json:"year"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid payload")
+		return
+	}
+	if err := s.store.UpdateMediaMetadata(req.MediaID, req.Title, req.Overview, req.PosterURL, req.BackdropURL, req.Genres, req.Year); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
 }
 
 func securityHeaders(next http.Handler) http.Handler {

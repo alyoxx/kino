@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/kino-media/kino/internal/db"
+	"github.com/alyoxx/kino/internal/db"
 )
 
 var videoExts = map[string]bool{

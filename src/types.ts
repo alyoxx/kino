@@ -110,3 +110,74 @@ export interface SystemStatus {
     unit_path: string;
   };
 }
+
+export interface MetadataSettings {
+  tmdb_configured: boolean;
+  tmdb_masked: string;
+  enabled_sources: string[];
+  preferred_lang: string;
+}
+
+export interface MetadataSearchResult {
+  provider: string;
+  external_id: string;
+  title: string;
+  year?: number;
+  media_type: 'movie' | 'episode';
+  overview: string;
+  poster_url: string;
+  backdrop_url: string;
+  genres: string;
+  rating?: number;
+}
+
+export interface TVMazeDiscoverItem {
+  id: string;
+  tvmaze_id: number;
+  title: string;
+  overview: string;
+  year?: number;
+  premiered?: string;
+  rating?: number;
+  weight: number;
+  status: string;
+  runtime: number;
+  network: string;
+  genres: string;
+  poster_url: string;
+  backdrop_url: string;
+  official_site?: string;
+}
+
+export interface TVMazeHomeFeed {
+  source: string;
+  fetched_at: number;
+  recent: TVMazeDiscoverItem[];
+  top_rated: TVMazeDiscoverItem[];
+  top_trending: TVMazeDiscoverItem[];
+}
+
+export interface TVMazeEpisode {
+  id: number;
+  name: string;
+  season: number;
+  number: number;
+  airdate: string;
+  runtime: number;
+  rating?: number;
+  image: string;
+  summary: string;
+}
+
+export interface TVMazeCastMember {
+  id: number;
+  name: string;
+  character: string;
+  image: string;
+}
+
+export interface TVMazeShowDetails {
+  show: TVMazeDiscoverItem;
+  episodes: TVMazeEpisode[];
+  cast: TVMazeCastMember[];
+}

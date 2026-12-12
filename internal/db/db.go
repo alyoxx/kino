@@ -192,6 +192,13 @@ func (s *Store) migrate() error {
 		started_at INTEGER NOT NULL,
 		last_ping INTEGER NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS watchlist (
+		user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+		added_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id, media_id)
+	);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -501,3 +508,54 @@ func (s *Store) RemoveActiveStream(id string) error {
 	_, err := s.db.Exec(`DELETE FROM active_streams WHERE id = ?`, id)
 	return err
 }
+
+func (s *Store) UpdateUserRole(id, role string) error {
+	_, err := s.db.Exec(`UPDATE users SET role = ? WHERE id = ?`, role, id)
+	return err
+}
+
+func (s *Store) DeleteUser(id string) error {
+	_, err := s.db.Exec(`DELETE FROM users WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) ToggleWatchlist(userID, mediaID string) (bool, error) {
+	var exists int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM watchlist WHERE user_id = ? AND media_id = ?`, userID, mediaID).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	if exists > 0 {
+		_, err = s.db.Exec(`DELETE FROM watchlist WHERE user_id = ? AND media_id = ?`, userID, mediaID)
+		return false, err
+	}
+	_, err = s.db.Exec(`INSERT INTO watchlist (user_id, media_id, added_at) VALUES (?, ?, ?)`, userID, mediaID, time.Now().Unix())
+	return true, err
+}
+
+func (s *Store) ListWatchlistIDs(userID string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT media_id FROM watchlist WHERE user_id = ? ORDER BY added_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) UpdateMediaMetadata(id, title, overview, posterURL, backdropURL, genres string, year int) error {
+	_, err := s.db.Exec(`
+		UPDATE media_items
+		SET title = ?, overview = ?, poster_url = ?, backdrop_url = ?, genres = ?, year = ?
+		WHERE id = ?
+	`, title, overview, posterURL, backdropURL, genres, year, id)
+	return err
+}
+

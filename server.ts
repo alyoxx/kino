@@ -94,12 +94,26 @@ interface ActiveStreamRecord {
   last_ping: number;
 }
 
+interface WatchlistEntry {
+  user_id: string;
+  media_id: string;
+  added_at: number;
+}
+
+interface MetadataSettings {
+  tmdb_key: string;
+  enabled_sources: string[];
+  preferred_lang: string;
+}
+
 interface StoreData {
   users: UserRecord[];
   libraries: LibraryRecord[];
   media: MediaRecord[];
   subtitles: SubtitleRecord[];
   progress: WatchProgressRecord[];
+  watchlist: WatchlistEntry[];
+  metadata_settings: MetadataSettings;
   tunnel: {
     enabled: boolean;
     connected: boolean;
@@ -122,6 +136,7 @@ interface AuthedRequest extends Request {
   claims?: Claims;
 }
 
+const DEFAULT_METADATA_SOURCES = ['tmdb', 'cinemeta', 'tvmaze', 'itunes', 'jikan', 'wikipedia', 'archive'];
 const activeStreams = new Map<string, ActiveStreamRecord>();
 const transcodeSessions = new Map<string, { dir: string; proc: ChildProcess; lastAccess: number }>();
 let tunnelProc: ChildProcess | null = null;
@@ -138,7 +153,27 @@ function loadStore(): StoreData {
   ensureDirs();
   if (fs.existsSync(STORE_PATH)) {
     try {
-      return JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as StoreData;
+      const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as Partial<StoreData>;
+      return {
+        users: parsed.users || [],
+        libraries: parsed.libraries || [],
+        media: parsed.media || [],
+        subtitles: parsed.subtitles || [],
+        progress: parsed.progress || [],
+        watchlist: parsed.watchlist || [],
+        metadata_settings: parsed.metadata_settings || {
+          tmdb_key: process.env.TMDB_API_KEY || '',
+          enabled_sources: DEFAULT_METADATA_SOURCES,
+          preferred_lang: 'en-US',
+        },
+        tunnel: parsed.tunnel || {
+          enabled: false,
+          connected: false,
+          mode: 'inactive',
+          public_url: '',
+          pid: 0,
+        },
+      };
     } catch {
       // fall through
     }
@@ -149,6 +184,12 @@ function loadStore(): StoreData {
     media: [],
     subtitles: [],
     progress: [],
+    watchlist: [],
+    metadata_settings: {
+      tmdb_key: process.env.TMDB_API_KEY || '',
+      enabled_sources: DEFAULT_METADATA_SOURCES,
+      preferred_lang: 'en-US',
+    },
     tunnel: {
       enabled: false,
       connected: false,
@@ -609,6 +650,444 @@ function decidePlayback(
   };
 }
 
+interface MetadataSearchResult {
+  provider: string;
+  external_id: string;
+  title: string;
+  year?: number;
+  media_type: 'movie' | 'episode';
+  overview: string;
+  poster_url: string;
+  backdrop_url: string;
+  genres: string;
+  rating?: number;
+}
+
+async function searchAllMetadataProviders(
+  query: string,
+  mediaType: string,
+  settings: MetadataSettings,
+): Promise<MetadataSearchResult[]> {
+  const enabled = new Set(settings.enabled_sources?.length ? settings.enabled_sources : DEFAULT_METADATA_SOURCES);
+  const lang = settings.preferred_lang || 'en-US';
+  const tasks: Promise<MetadataSearchResult[]>[] = [];
+
+  if (enabled.has('tmdb') && settings.tmdb_key) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const ep =
+          mediaType === 'movie'
+            ? 'https://api.themoviedb.org/3/search/movie'
+            : mediaType === 'episode' || mediaType === 'series'
+              ? 'https://api.themoviedb.org/3/search/tv'
+              : 'https://api.themoviedb.org/3/search/multi';
+        const u = new URL(ep);
+        u.searchParams.set('query', query);
+        u.searchParams.set('language', lang);
+        const headers: Record<string, string> = {};
+        if (settings.tmdb_key.startsWith('eyJ')) {
+          headers.Authorization = `Bearer ${settings.tmdb_key}`;
+        } else {
+          u.searchParams.set('api_key', settings.tmdb_key);
+        }
+        const r = await fetch(u.toString(), { headers, signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const data = (await r.json()) as {
+          results?: Array<{
+            id: number;
+            title?: string;
+            name?: string;
+            overview?: string;
+            poster_path?: string;
+            backdrop_path?: string;
+            release_date?: string;
+            first_air_date?: string;
+            media_type?: string;
+            vote_average?: number;
+          }>;
+        };
+        return (data.results || []).slice(0, 5).map((x) => {
+          const dt = x.release_date || x.first_air_date || '';
+          const poster = x.poster_path ? `https://image.tmdb.org/t/p/w780${x.poster_path}` : '';
+          const backdrop = x.backdrop_path ? `https://image.tmdb.org/t/p/original${x.backdrop_path}` : poster;
+          return {
+            provider: 'TMDB',
+            external_id: String(x.id),
+            title: x.title || x.name || query,
+            year: dt.length >= 4 ? Number(dt.slice(0, 4)) : undefined,
+            media_type: x.media_type === 'tv' || mediaType === 'episode' ? 'episode' : 'movie',
+            overview: x.overview || '',
+            poster_url: poster,
+            backdrop_url: backdrop,
+            genres: 'TMDB',
+            rating: x.vote_average ? Number(x.vote_average.toFixed(1)) : undefined,
+          };
+        });
+      })().catch(() => []),
+    );
+  }
+
+  if (enabled.has('cinemeta')) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const kind = mediaType === 'episode' || mediaType === 'series' ? 'series' : 'movie';
+        const url = `https://v3-cinemeta.strem.io/catalog/${kind}/top/search=${encodeURIComponent(query)}.json`;
+        const r = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const data = (await r.json()) as {
+          metas?: Array<{
+            id: string;
+            name: string;
+            poster?: string;
+            background?: string;
+            description?: string;
+            releaseInfo?: string;
+            genres?: string[];
+            imdbRating?: string;
+          }>;
+        };
+        return (data.metas || []).slice(0, 5).map((m) => ({
+          provider: 'Cinemeta (Free)',
+          external_id: m.id,
+          title: m.name,
+          year: m.releaseInfo ? Number(m.releaseInfo.split('–')[0]) || undefined : undefined,
+          media_type: kind === 'series' ? 'episode' : 'movie',
+          overview: m.description || '',
+          poster_url: m.poster || '',
+          backdrop_url: m.background || m.poster || '',
+          genres: (m.genres || []).join(' · ') || 'Feature',
+          rating: m.imdbRating ? Number(m.imdbRating) || undefined : undefined,
+        }));
+      })().catch(() => []),
+    );
+  }
+
+  if (enabled.has('tvmaze')) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const url = `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`;
+        const r = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const data = (await r.json()) as Array<{
+          show: {
+            id: number;
+            name: string;
+            premiered?: string;
+            genres?: string[];
+            summary?: string;
+            rating?: { average?: number };
+            image?: { original?: string; medium?: string };
+          };
+        }>;
+        return data.slice(0, 5).map(({ show }) => ({
+          provider: 'TVmaze (Free)',
+          external_id: String(show.id),
+          title: show.name,
+          year: show.premiered ? Number(show.premiered.slice(0, 4)) || undefined : undefined,
+          media_type: 'episode',
+          overview: (show.summary || '').replace(/<[^>]+>/g, '').trim(),
+          poster_url: show.image?.original || show.image?.medium || '',
+          backdrop_url: show.image?.original || show.image?.medium || '',
+          genres: (show.genres || []).join(' · ') || 'Series',
+          rating: show.rating?.average || undefined,
+        }));
+      })().catch(() => []),
+    );
+  }
+
+  if (enabled.has('itunes')) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const isShow = mediaType === 'episode' || mediaType === 'series';
+        const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=${isShow ? 'tvShow' : 'movie'}&entity=${isShow ? 'tvSeason' : 'movie'}&limit=5`;
+        const r = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const data = (await r.json()) as {
+          results?: Array<{
+            trackId?: number;
+            collectionId?: number;
+            trackName?: string;
+            collectionName?: string;
+            artworkUrl100?: string;
+            releaseDate?: string;
+            primaryGenreName?: string;
+            longDescription?: string;
+            shortDescription?: string;
+          }>;
+        };
+        return (data.results || []).map((x) => {
+          const art = x.artworkUrl100 || '';
+          return {
+            provider: 'Apple iTunes (Free)',
+            external_id: String(x.trackId || x.collectionId || ''),
+            title: x.trackName || x.collectionName || query,
+            year: x.releaseDate ? Number(x.releaseDate.slice(0, 4)) || undefined : undefined,
+            media_type: isShow ? 'episode' : 'movie',
+            overview: x.longDescription || x.shortDescription || '',
+            poster_url: art.replace('100x100bb', '900x1350bb'),
+            backdrop_url: art.replace('100x100bb', '1600x900bb'),
+            genres: x.primaryGenreName || 'Cinema',
+          };
+        });
+      })().catch(() => []),
+    );
+  }
+
+  if (enabled.has('jikan')) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const url = `https://api.jikan.moe/v4/anime?limit=4&q=${encodeURIComponent(query)}`;
+        const r = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const data = (await r.json()) as {
+          data?: Array<{
+            mal_id: number;
+            title: string;
+            synopsis?: string;
+            score?: number;
+            year?: number;
+            images?: { jpg?: { large_image_url?: string } };
+            genres?: Array<{ name: string }>;
+          }>;
+        };
+        return (data.data || []).map((a) => ({
+          provider: 'Jikan Anime (Free)',
+          external_id: String(a.mal_id),
+          title: a.title,
+          year: a.year || undefined,
+          media_type: 'episode',
+          overview: a.synopsis || '',
+          poster_url: a.images?.jpg?.large_image_url || '',
+          backdrop_url: a.images?.jpg?.large_image_url || '',
+          genres: (a.genres || []).map((g) => g.name).join(' · ') || 'Anime',
+          rating: a.score || undefined,
+        }));
+      })().catch(() => []),
+    );
+  }
+
+  if (enabled.has('wikipedia')) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const slug = encodeURIComponent(query.trim().replace(/\s+/g, '_'));
+        const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`;
+        const r = await fetch(url, {
+          headers: { 'User-Agent': 'KinoMediaServer/1.0' },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!r.ok) return [];
+        const data = (await r.json()) as {
+          pageid?: number;
+          title?: string;
+          extract?: string;
+          thumbnail?: { source?: string };
+          originalimage?: { source?: string };
+        };
+        if (!data.title || !data.extract) return [];
+        const img = data.originalimage?.source || data.thumbnail?.source || '';
+        return [
+          {
+            provider: 'Wikipedia (Free)',
+            external_id: String(data.pageid || slug),
+            title: data.title,
+            media_type: 'movie',
+            overview: data.extract,
+            poster_url: img,
+            backdrop_url: img,
+            genres: 'Editorial',
+          },
+        ];
+      })().catch(() => []),
+    );
+  }
+
+  if (enabled.has('archive')) {
+    tasks.push(
+      (async (): Promise<MetadataSearchResult[]> => {
+        const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+          `title:(${query}) AND mediatype:(movies)`,
+        )}&fl[]=identifier,title,description,year&rows=3&page=1&output=json`;
+        const r = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const data = (await r.json()) as {
+          response?: {
+            docs?: Array<{
+              identifier: string;
+              title?: string;
+              description?: string | string[];
+              year?: string | number;
+            }>;
+          };
+        };
+        return (data.response?.docs || []).map((d) => {
+          const desc = Array.isArray(d.description) ? d.description[0] : d.description || '';
+          const thumb = `https://archive.org/services/img/${d.identifier}`;
+          return {
+            provider: 'Internet Archive (Free)',
+            external_id: d.identifier,
+            title: d.title || query,
+            year: d.year ? Number(d.year) || undefined : undefined,
+            media_type: 'movie',
+            overview: String(desc).replace(/<[^>]+>/g, '').slice(0, 420),
+            poster_url: thumb,
+            backdrop_url: thumb,
+            genres: 'Archive Cinema',
+          };
+        });
+      })().catch(() => []),
+    );
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const out: MetadataSearchResult[] = [];
+  for (const item of settled) {
+    if (item.status === 'fulfilled') {
+      out.push(...item.value);
+    }
+  }
+  return out;
+}
+
+interface TVMazeRawShow {
+  id: number;
+  url?: string;
+  name: string;
+  type?: string;
+  language?: string;
+  genres?: string[];
+  status?: string;
+  runtime?: number;
+  averageRuntime?: number;
+  premiered?: string;
+  ended?: string;
+  officialSite?: string;
+  rating?: { average?: number | null };
+  weight?: number;
+  network?: { name?: string } | null;
+  webChannel?: { name?: string } | null;
+  image?: { medium?: string; original?: string } | null;
+  summary?: string | null;
+}
+
+export interface TVMazeDiscoverItem {
+  id: string;
+  tvmaze_id: number;
+  title: string;
+  overview: string;
+  year?: number;
+  premiered?: string;
+  rating?: number;
+  weight: number;
+  status: string;
+  runtime: number;
+  network: string;
+  genres: string;
+  poster_url: string;
+  backdrop_url: string;
+  official_site?: string;
+}
+
+interface TVMazeDiscoveryCache {
+  fetched_at: number;
+  recent: TVMazeDiscoverItem[];
+  top_rated: TVMazeDiscoverItem[];
+  top_trending: TVMazeDiscoverItem[];
+}
+
+let tvmazeHomeCache: TVMazeDiscoveryCache | null = null;
+const tvmazeDetailCache = new Map<number, { fetched_at: number; payload: unknown }>();
+
+function mapTVMazeShow(s: TVMazeRawShow): TVMazeDiscoverItem {
+  const cleanSummary = (s.summary || '').replace(/<[^>]+>/g, '').trim();
+  const poster = s.image?.original || s.image?.medium || '';
+  return {
+    id: `tvmaze-${s.id}`,
+    tvmaze_id: s.id,
+    title: s.name,
+    overview: cleanSummary || 'Acclaimed series indexed live from TVmaze.',
+    year: s.premiered ? Number(s.premiered.slice(0, 4)) || undefined : undefined,
+    premiered: s.premiered || undefined,
+    rating: typeof s.rating?.average === 'number' ? s.rating.average : undefined,
+    weight: s.weight || 0,
+    status: s.status || 'Series',
+    runtime: s.averageRuntime || s.runtime || 45,
+    network: s.webChannel?.name || s.network?.name || 'TVmaze',
+    genres: (s.genres || []).slice(0, 3).join(' · ') || 'Drama',
+    poster_url: poster,
+    backdrop_url: poster,
+    official_site: s.officialSite || s.url,
+  };
+}
+
+async function fetchTVMazeHomeDiscovery(): Promise<TVMazeDiscoveryCache> {
+  const now = Date.now();
+  if (tvmazeHomeCache && now - tvmazeHomeCache.fetched_at < 15 * 60 * 1000) {
+    return tvmazeHomeCache;
+  }
+
+  const pages = [0, 1, 180, 220, 260, 290, 310, 330, 355];
+  const results = await Promise.allSettled(
+    pages.map(async (page) => {
+      const r = await fetch(`https://api.tvmaze.com/shows?page=${page}`, {
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!r.ok) return [] as TVMazeRawShow[];
+      return (await r.json()) as TVMazeRawShow[];
+    }),
+  );
+
+  const byId = new Map<number, TVMazeRawShow>();
+  for (const res of results) {
+    if (res.status !== 'fulfilled') continue;
+    for (const s of res.value) {
+      if (s && s.id && s.image?.original && s.type === 'Scripted') {
+        byId.set(s.id, s);
+      }
+    }
+  }
+
+  const all = Array.from(byId.values());
+  if (all.length === 0 && tvmazeHomeCache) {
+    return tvmazeHomeCache;
+  }
+
+  const recent = all
+    .filter((s) => (s.premiered || '') >= '2024-01-01' && (s.weight || 0) >= 82)
+    .sort((a, b) => {
+      const scoreA = (a.rating?.average || 6.8) * 10 + (a.weight || 0);
+      const scoreB = (b.rating?.average || 6.8) * 10 + (b.weight || 0);
+      return scoreB - scoreA;
+    })
+    .slice(0, 14)
+    .map(mapTVMazeShow);
+
+  const topRated = all
+    .filter((s) => (s.rating?.average || 0) >= 8.2 && (s.weight || 0) >= 85)
+    .sort((a, b) => (b.rating?.average || 0) - (a.rating?.average || 0))
+    .slice(0, 14)
+    .map(mapTVMazeShow);
+
+  const topTrending = all
+    .filter((s) => (s.weight || 0) >= 94 && (s.rating?.average || 0) >= 7.5)
+    .sort((a, b) => {
+      const recencyBonusA = (a.premiered || '') >= '2020-01-01' || a.status === 'Running' ? 14 : 0;
+      const recencyBonusB = (b.premiered || '') >= '2020-01-01' || b.status === 'Running' ? 14 : 0;
+      const scoreA = (a.weight || 0) + (a.rating?.average || 0) * 6 + recencyBonusA;
+      const scoreB = (b.weight || 0) + (b.rating?.average || 0) * 6 + recencyBonusB;
+      return scoreB - scoreA;
+    })
+    .slice(0, 10)
+    .map(mapTVMazeShow);
+
+  tvmazeHomeCache = {
+    fetched_at: now,
+    recent,
+    top_rated: topRated,
+    top_trending: topTrending,
+  };
+  return tvmazeHomeCache;
+}
+
 async function startServer() {
   const store = loadStore();
   hwAccelCache = await detectHWAccel();
@@ -655,6 +1134,138 @@ async function startServer() {
       role: 'admin',
       password_hash: hashPassword(password),
       avatar_color: '#f59e0b',
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    s.users.push(user);
+    saveStore(s);
+
+    const token = signToken({
+      sub: user.id,
+      username: user.username,
+      display_name: user.display_name,
+      role: user.role,
+    });
+    const { password_hash: _ph, ...safeUser } = user;
+    res.status(201).json({ token, user: safeUser });
+  });
+
+  app.get('/api/catalog', (_req, res) => {
+    const s = loadStore();
+    res.json(
+      s.media.map((m) => ({
+        ...m,
+        progress_sec: 0,
+        completed: false,
+      })),
+    );
+  });
+
+  app.get('/api/discover/tvmaze', async (_req, res) => {
+    try {
+      const feed = await fetchTVMazeHomeDiscovery();
+      res.json({
+        source: 'tvmaze',
+        ...feed,
+      });
+    } catch {
+      res.json({
+        source: 'tvmaze',
+        fetched_at: Date.now(),
+        recent: [],
+        top_rated: [],
+        top_trending: [],
+      });
+    }
+  });
+
+  app.get('/api/discover/tvmaze/:id', async (req, res) => {
+    const rawId = String(req.params.id || '').trim();
+    if (!/^\d+$/.test(rawId)) {
+      res.status(400).json({ error: 'invalid show id' });
+      return;
+    }
+    const showId = Number(rawId);
+    const cached = tvmazeDetailCache.get(showId);
+    if (cached && Date.now() - cached.fetched_at < 30 * 60 * 1000) {
+      res.json(cached.payload);
+      return;
+    }
+    try {
+      const r = await fetch(
+        `https://api.tvmaze.com/shows/${showId}?embed[]=episodes&embed[]=cast`,
+        { signal: AbortSignal.timeout(7500) },
+      );
+      if (!r.ok) {
+        res.status(404).json({ error: 'show not found on TVmaze' });
+        return;
+      }
+      const data = (await r.json()) as TVMazeRawShow & {
+        _embedded?: {
+          episodes?: Array<{
+            id: number;
+            name: string;
+            season: number;
+            number: number;
+            airdate?: string;
+            runtime?: number;
+            rating?: { average?: number | null };
+            image?: { medium?: string; original?: string } | null;
+            summary?: string | null;
+          }>;
+          cast?: Array<{
+            person?: { id: number; name: string; image?: { medium?: string } | null };
+            character?: { name: string };
+          }>;
+        };
+      };
+      const payload = {
+        show: mapTVMazeShow(data),
+        episodes: (data._embedded?.episodes || []).map((ep) => ({
+          id: ep.id,
+          name: ep.name,
+          season: ep.season,
+          number: ep.number,
+          airdate: ep.airdate || '',
+          runtime: ep.runtime || data.runtime || 45,
+          rating: typeof ep.rating?.average === 'number' ? ep.rating.average : undefined,
+          image: ep.image?.original || ep.image?.medium || '',
+          summary: (ep.summary || '').replace(/<[^>]+>/g, '').trim(),
+        })),
+        cast: (data._embedded?.cast || []).slice(0, 10).map((c) => ({
+          id: c.person?.id || 0,
+          name: c.person?.name || '',
+          character: c.character?.name || '',
+          image: c.person?.image?.medium || '',
+        })),
+      };
+      tvmazeDetailCache.set(showId, { fetched_at: Date.now(), payload });
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'Unable to reach TVmaze right now' });
+    }
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const s = loadStore();
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const displayName = String(req.body?.display_name || '').trim();
+    const password = String(req.body?.password || '');
+    const avatarColor = String(req.body?.avatar_color || '#e11d48');
+    if (!username || !displayName || password.length < 4) {
+      res.status(400).json({ error: 'username, display name, and password (min 4 chars) are required' });
+      return;
+    }
+    if (s.users.some((u) => u.username === username)) {
+      res.status(409).json({ error: 'username is already taken' });
+      return;
+    }
+    const user: UserRecord = {
+      id: crypto.randomUUID(),
+      username,
+      display_name: displayName,
+      role: 'member',
+      password_hash: hashPassword(password),
+      avatar_color: avatarColor,
       created_at: Math.floor(Date.now() / 1000),
     };
     s.users.push(user);
@@ -736,6 +1347,39 @@ async function startServer() {
     res.status(201).json(safe);
   });
 
+  app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
+    const s = loadStore();
+    res.json(s.users.map(({ password_hash: _ph, ...safe }) => safe));
+  });
+
+  app.patch('/api/users/:id/role', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const s = loadStore();
+    const role = req.body?.role;
+    if (!['admin', 'member', 'guest'].includes(role)) {
+      res.status(400).json({ error: 'invalid role' });
+      return;
+    }
+    const u = s.users.find((x) => x.id === req.params.id);
+    if (!u) {
+      res.status(404).json({ error: 'user not found' });
+      return;
+    }
+    u.role = role;
+    saveStore(s);
+    res.json({ updated: true });
+  });
+
+  app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    if (req.claims!.sub === req.params.id) {
+      res.status(400).json({ error: 'cannot delete your active account' });
+      return;
+    }
+    const s = loadStore();
+    s.users = s.users.filter((u) => u.id !== req.params.id);
+    saveStore(s);
+    res.json({ deleted: true });
+  });
+
   app.get('/api/media', requireAuth, (req: AuthedRequest, res) => {
     const s = loadStore();
     const uid = req.claims!.sub;
@@ -748,6 +1392,28 @@ async function startServer() {
       };
     });
     res.json(enriched);
+  });
+
+  app.get('/api/watchlist', requireAuth, (req: AuthedRequest, res) => {
+    const s = loadStore();
+    const ids = s.watchlist.filter((w) => w.user_id === req.claims!.sub).map((w) => w.media_id);
+    res.json(ids);
+  });
+
+  app.post('/api/watchlist/:id', requireAuth, (req: AuthedRequest, res) => {
+    const s = loadStore();
+    const uid = req.claims!.sub;
+    const mid = String(req.params.id);
+    const idx = s.watchlist.findIndex((w) => w.user_id === uid && w.media_id === mid);
+    let inWatchlist = false;
+    if (idx >= 0) {
+      s.watchlist.splice(idx, 1);
+    } else {
+      s.watchlist.push({ user_id: uid, media_id: mid, added_at: Math.floor(Date.now() / 1000) });
+      inWatchlist = true;
+    }
+    saveStore(s);
+    res.json({ in_watchlist: inWatchlist });
   });
 
   app.get('/api/libraries', requireAuth, (_req, res) => {
@@ -1187,8 +1853,101 @@ async function startServer() {
       current_version: 'v1.0.0',
       latest_version: 'v1.0.0',
       update_available: false,
-      release_url: 'https://github.com/kino-media/kino/releases/latest',
+      release_url: 'https://github.com/alyoxx/kino/releases/latest',
     });
+  });
+
+  app.delete('/api/streams/:id', requireAuth, requireAdmin, (req, res) => {
+    activeStreams.delete(String(req.params.id));
+    res.json({ terminated: true });
+  });
+
+  app.get('/api/settings/metadata', requireAuth, requireAdmin, (_req, res) => {
+    const s = loadStore();
+    const key = s.metadata_settings.tmdb_key || '';
+    res.json({
+      tmdb_configured: key.length > 0,
+      tmdb_masked: key.length > 4 ? `••••${key.slice(-4)}` : key ? '••••' : '',
+      enabled_sources: s.metadata_settings.enabled_sources,
+      preferred_lang: s.metadata_settings.preferred_lang,
+    });
+  });
+
+  app.post('/api/settings/metadata', requireAuth, requireAdmin, (req, res) => {
+    const s = loadStore();
+    if (typeof req.body?.tmdb_key === 'string') {
+      s.metadata_settings.tmdb_key = req.body.tmdb_key.trim();
+    }
+    if (Array.isArray(req.body?.enabled_sources)) {
+      s.metadata_settings.enabled_sources = req.body.enabled_sources.filter((x: unknown) => typeof x === 'string');
+    }
+    if (typeof req.body?.preferred_lang === 'string' && req.body.preferred_lang.trim()) {
+      s.metadata_settings.preferred_lang = req.body.preferred_lang.trim();
+    }
+    saveStore(s);
+    const key = s.metadata_settings.tmdb_key || '';
+    res.json({
+      tmdb_configured: key.length > 0,
+      tmdb_masked: key.length > 4 ? `••••${key.slice(-4)}` : key ? '••••' : '',
+      enabled_sources: s.metadata_settings.enabled_sources,
+      preferred_lang: s.metadata_settings.preferred_lang,
+    });
+  });
+
+  app.post('/api/settings/tmdb/verify', requireAuth, requireAdmin, async (req, res) => {
+    const s = loadStore();
+    const key = String(req.body?.tmdb_key || s.metadata_settings.tmdb_key || '').trim();
+    if (!key) {
+      res.status(400).json({ error: 'Please enter a TMDB API key or Read Access Token' });
+      return;
+    }
+    try {
+      const headers: Record<string, string> = {};
+      let url = 'https://api.themoviedb.org/3/configuration';
+      if (key.startsWith('eyJ')) {
+        headers.Authorization = `Bearer ${key}`;
+      } else {
+        url += `?api_key=${encodeURIComponent(key)}`;
+      }
+      const r = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) {
+        res.status(400).json({ error: `TMDB returned HTTP ${r.status}` });
+        return;
+      }
+      res.json({ valid: true });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to reach TMDB' });
+    }
+  });
+
+  app.post('/api/metadata/search', requireAuth, requireAdmin, async (req, res) => {
+    const s = loadStore();
+    const query = String(req.body?.query || '').trim();
+    const mediaType = String(req.body?.media_type || '');
+    if (!query) {
+      res.status(400).json({ error: 'query is required' });
+      return;
+    }
+    const results = await searchAllMetadataProviders(query, mediaType, s.metadata_settings);
+    res.json(results);
+  });
+
+  app.post('/api/metadata/apply', requireAuth, requireAdmin, (req, res) => {
+    const s = loadStore();
+    const mediaId = String(req.body?.media_id || '');
+    const item = s.media.find((m) => m.id === mediaId);
+    if (!item) {
+      res.status(404).json({ error: 'media item not found' });
+      return;
+    }
+    if (typeof req.body?.title === 'string' && req.body.title.trim()) item.title = req.body.title.trim();
+    if (typeof req.body?.overview === 'string') item.overview = req.body.overview;
+    if (typeof req.body?.poster_url === 'string' && req.body.poster_url) item.poster_url = req.body.poster_url;
+    if (typeof req.body?.backdrop_url === 'string' && req.body.backdrop_url) item.backdrop_url = req.body.backdrop_url;
+    if (typeof req.body?.genres === 'string' && req.body.genres) item.genres = req.body.genres;
+    if (typeof req.body?.year === 'number' && req.body.year > 1900) item.year = req.body.year;
+    saveStore(s);
+    res.json(item);
   });
 
   // Vite dev middleware or static dist serving

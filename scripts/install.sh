@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_OWNER="${KINO_REPO_OWNER:-kino-media}"
+REPO_OWNER="${KINO_REPO_OWNER:-alyoxx}"
 REPO_NAME="${KINO_REPO_NAME:-kino}"
 INSTALL_DIR="${KINO_INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="kino"

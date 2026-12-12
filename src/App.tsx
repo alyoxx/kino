@@ -410,19 +410,27 @@ export default function App() {
             <div className="max-w-[1440px] mx-auto px-6 md:px-12 py-20 text-center">
               <p className="text-sm text-zinc-400 mb-4">
                 {activeTab === 'mylist'
-                  ? 'Your personal watchlist is empty. Click + on any title to save it here.'
-                  : 'No titles match your current filter.'}
+                  ? 'Your personal watchlist is empty. Save items from your library to see them here.'
+                  : activeTab === 'movies' && media.length === 0
+                    ? 'No local movie folders mounted yet. Add a media directory in Control → Libraries to stream via Video.js v10.'
+                    : 'No titles match your current filter.'}
               </p>
               <button
                 type="button"
                 onClick={() => {
                   setGenreFilter('All');
                   setSearchQuery('');
-                  if (activeTab === 'mylist') setActiveTab('discover');
+                  if (activeTab === 'movies' && user?.role === 'admin') {
+                    setActiveTab('control');
+                  } else {
+                    setActiveTab('discover');
+                  }
                 }}
-                className="rounded-full bg-rose-600 text-white font-semibold text-xs px-5 py-2.5 cursor-pointer"
+                className="rounded-full bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs px-5 py-2.5 cursor-pointer transition-colors"
               >
-                Browse Catalog
+                {activeTab === 'movies' && user?.role === 'admin'
+                  ? 'Mount Library Folder'
+                  : 'Explore Series'}
               </button>
             </div>
           ) : (

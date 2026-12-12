@@ -139,7 +139,7 @@ export function TVMazeModal({
           <p className="text-sm text-zinc-300 leading-relaxed">{activeShow.overview}</p>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {localMatch ? (
+            {localMatch && (
               <button
                 type="button"
                 onClick={() => onPlayLibraryItem(localMatch)}
@@ -148,16 +148,7 @@ export function TVMazeModal({
                 <Play className="w-3.5 h-3.5 fill-white" />
                 <span>Play from Library</span>
               </button>
-            ) : libraryMedia[0] ? (
-              <button
-                type="button"
-                onClick={() => onPlayLibraryItem(libraryMedia[0])}
-                className="inline-flex items-center gap-2 rounded-full bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-xs px-5 py-2.5 transition-all cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 fill-zinc-950" />
-                <span>Launch Video.js Preview</span>
-              </button>
-            ) : null}
+            )}
 
             {isAdmin && (
               <button

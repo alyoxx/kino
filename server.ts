@@ -14,7 +14,6 @@ const execFileAsync = promisify(execFile);
 const PORT = 3000;
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.resolve(ROOT_DIR, '.kino-preview');
-const SAMPLE_MEDIA_DIR = path.join(DATA_DIR, 'media');
 const TRANSCODE_DIR = path.join(DATA_DIR, 'transcodes');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
 const JWT_SECRET = process.env.KINO_JWT_SECRET || crypto.randomBytes(32).toString('hex');
@@ -145,7 +144,6 @@ let hwAccelCache = 'software';
 
 function ensureDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(SAMPLE_MEDIA_DIR, { recursive: true });
   fs.mkdirSync(TRANSCODE_DIR, { recursive: true });
 }
 
@@ -289,112 +287,14 @@ async function detectHWAccel(): Promise<string> {
   return 'software';
 }
 
-interface CatalogSeed {
-  filename: string;
-  imageRel: string;
-  title: string;
-  overview: string;
-  media_type: 'movie' | 'episode';
-  series_name?: string;
-  season_number?: number;
-  episode_number?: number;
-  year?: number;
-  genres: string;
-  poster_url: string;
-  backdrop_url: string;
-  freq: number;
-  srt?: string;
-}
-
-const INITIAL_REELS: CatalogSeed[] = [
-  {
-    filename: 'Blade Horizon (2025).mp4',
-    imageRel: 'src/assets/images/hero_blade_horizon_1797105980247.jpg',
-    title: 'Blade Horizon',
-    overview:
-      'An archivist stationed at the North Atlantic telemetry array intercepts an anomalous deep-ocean acoustic signal that predates modern civilization.',
-    media_type: 'movie',
-    year: 2025,
-    genres: 'Sci-Fi · Mystery',
-    poster_url: '/src/assets/images/hero_blade_horizon_1797105980247.jpg',
-    backdrop_url: '/src/assets/images/hero_blade_horizon_1797105980247.jpg',
-    freq: 196,
-    srt: `1\n00:00:00,400 --> 00:00:04,500\nNorth Atlantic Array — Log 442. Direct Play active.\n\n2\n00:00:04,800 --> 00:00:09,500\n"Signal integrity nominal. Zero transcode overhead."\n`,
-  },
-  {
-    filename: 'Solaris Drift (2024).mkv',
-    imageRel: 'src/assets/images/poster_solaris_drift_1797105980538.jpg',
-    title: 'Solaris Drift',
-    overview:
-      'During the final orbital eclipse of Station Helios, a solo flight engineer must decide whether to burn the reserve thrusters or remain in silent orbit.',
-    media_type: 'movie',
-    year: 2024,
-    genres: 'Sci-Fi · Drama',
-    poster_url: '/src/assets/images/poster_solaris_drift_1797105980538.jpg',
-    backdrop_url: '/src/assets/images/poster_solaris_drift_1797105980538.jpg',
-    freq: 220,
-    srt: `1\n00:00:00,500 --> 00:00:04,600\nMKV container detected — remuxing on-the-fly via Direct Stream.\n\n2\n00:00:05,000 --> 00:00:09,500\nHelios Orbital Station entering eclipse corridor.\n`,
-  },
-  {
-    filename: 'Nordic Silence - S01E01 - Fjord.mp4',
-    imageRel: 'src/assets/images/poster_nordic_silence_1797105980637.jpg',
-    title: 'Fjord',
-    overview:
-      'Inspector Lindqvist retreats to a remote timber cabin along the Tromsø fjord, only to uncover an abandoned maritime tape archive beneath the pier.',
-    media_type: 'episode',
-    series_name: 'Nordic Silence',
-    season_number: 1,
-    episode_number: 1,
-    year: 2025,
-    genres: 'Thriller · Nordic Noir',
-    poster_url: '/src/assets/images/poster_nordic_silence_1797105980637.jpg',
-    backdrop_url: '/src/assets/images/poster_nordic_silence_1797105980637.jpg',
-    freq: 246.94,
-    srt: `1\n00:00:00,500 --> 00:00:04,500\nTromsø Fjord — Winter Solstice.\n\n2\n00:00:05,000 --> 00:00:09,200\nEpisode 1: Fjord.\n`,
-  },
-  {
-    filename: 'Midnight Kyoto (2023).mp4',
-    imageRel: 'src/assets/images/poster_midnight_kyoto_1797105980725.jpg',
-    title: 'Midnight Kyoto',
-    overview:
-      'Over the course of one rain-soaked night in Gion, a jazz vinyl restorer traces the origin of an unmarked acetate pressing left on his counter.',
-    media_type: 'movie',
-    year: 2023,
-    genres: 'Drama · Music',
-    poster_url: '/src/assets/images/poster_midnight_kyoto_1797105980725.jpg',
-    backdrop_url: '/src/assets/images/poster_midnight_kyoto_1797105980725.jpg',
-    freq: 261.63,
-  },
-  {
-    filename: 'Monolith Pulse - S01E02 - Transit.mkv',
-    imageRel: 'src/assets/images/poster_monolith_pulse_1797105981363.jpg',
-    title: 'Transit',
-    overview:
-      'At the Atacama concrete observatory, astronomers capture a repeatable sub-millisecond radio burst aligned with a rogue interstellar transit.',
-    media_type: 'episode',
-    series_name: 'Monolith Pulse',
-    season_number: 1,
-    episode_number: 2,
-    year: 2025,
-    genres: 'Sci-Fi · Documentary',
-    poster_url: '/src/assets/images/poster_monolith_pulse_1797105981363.jpg',
-    backdrop_url: '/src/assets/images/poster_monolith_pulse_1797105981363.jpg',
-    freq: 293.66,
-  },
-  {
-    filename: 'Atelier Glass (2024).mp4',
-    imageRel: 'src/assets/images/poster_atelier_glass_1797105981822.jpg',
-    title: 'Atelier Glass',
-    overview:
-      'An intimate portrait of a master cellist preparing a 17th-century instrument for a single nocturnal recording inside a resonant walnut hall.',
-    media_type: 'movie',
-    year: 2024,
-    genres: 'Documentary · Arts',
-    poster_url: '/src/assets/images/poster_atelier_glass_1797105981822.jpg',
-    backdrop_url: '/src/assets/images/poster_atelier_glass_1797105981822.jpg',
-    freq: 329.63,
-  },
-];
+const LEGACY_DEMO_FILES = new Set([
+  'Blade Horizon (2025).mp4',
+  'Solaris Drift (2024).mkv',
+  'Nordic Silence - S01E01 - Fjord.mp4',
+  'Midnight Kyoto (2023).mp4',
+  'Monolith Pulse - S01E02 - Transit.mkv',
+  'Atelier Glass (2024).mp4',
+]);
 
 async function probeFile(filePath: string) {
   try {
@@ -413,141 +313,30 @@ async function probeFile(filePath: string) {
   }
 }
 
-async function encodeSeedItem(seed: CatalogSeed, outPath: string, imgPath: string) {
-  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) return;
-  if (!fs.existsSync(imgPath)) return;
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-loop',
-    '1',
-    '-framerate',
-    '5',
-    '-i',
-    imgPath,
-    '-f',
-    'lavfi',
-    '-i',
-    `sine=frequency=${seed.freq}:duration=8`,
-    '-vf',
-    'scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
-    '-c:v',
-    'libx264',
-    '-preset',
-    'ultrafast',
-    '-tune',
-    'stillimage',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '128k',
-    '-t',
-    '8',
-    '-shortest',
-    outPath,
-  ]);
-}
+function purgeLegacyDemoData(store: StoreData) {
+  const demoMediaIds = new Set(
+    store.media
+      .filter((m) => LEGACY_DEMO_FILES.has(path.basename(m.file_path)))
+      .map((m) => m.id),
+  );
+  const demoDir = path.join(DATA_DIR, 'media');
+  const prevLibCount = store.libraries.length;
+  const prevMediaCount = store.media.length;
 
-async function seedRealMediaLibrary(store: StoreData) {
-  if (store.libraries.length > 0 && store.media.length > 0) return;
+  store.media = store.media.filter((m) => !demoMediaIds.has(m.id));
+  store.subtitles = store.subtitles.filter((s) => !demoMediaIds.has(s.media_id));
+  store.progress = store.progress.filter((p) => !demoMediaIds.has(p.media_id));
+  store.watchlist = store.watchlist.filter((w) => !demoMediaIds.has(w.media_id));
+  store.libraries = store.libraries.filter(
+    (l) => !(l.name === 'Cinema Vault' && path.resolve(l.path) === path.resolve(demoDir)),
+  );
 
-  const libId = crypto.randomUUID();
-  const now = Math.floor(Date.now() / 1000);
-  store.libraries = [
-    {
-      id: libId,
-      name: 'Cinema Vault',
-      path: SAMPLE_MEDIA_DIR,
-      media_type: 'mixed',
-      last_scanned: now,
-      created_at: now,
-    },
-  ];
-
-  for (let i = 0; i < INITIAL_REELS.length; i++) {
-    const seed = INITIAL_REELS[i];
-    const outPath = path.join(SAMPLE_MEDIA_DIR, seed.filename);
-    const ext = path.extname(outPath).slice(1).toLowerCase();
-    const mediaId = crypto.randomUUID();
-
-    if (seed.srt) {
-      const srtPath = outPath.replace(/\.(mp4|mkv)$/i, '.en.srt');
-      if (!fs.existsSync(srtPath)) {
-        fs.writeFileSync(srtPath, seed.srt, 'utf8');
-      }
-    }
-
-    store.media.push({
-      id: mediaId,
-      library_id: libId,
-      file_path: outPath,
-      title: seed.title,
-      overview: seed.overview,
-      media_type: seed.media_type,
-      series_name: seed.series_name,
-      season_number: seed.season_number,
-      episode_number: seed.episode_number,
-      year: seed.year,
-      container: ext,
-      video_codec: 'h264',
-      audio_codec: 'aac',
-      width: 960,
-      height: 540,
-      bitrate: 420000,
-      duration: 8,
-      file_size: fs.existsSync(outPath) ? fs.statSync(outPath).size : 240000,
-      poster_url: seed.poster_url,
-      backdrop_url: seed.backdrop_url,
-      genres: seed.genres,
-      added_at: now - i * 3600,
-    });
-
-    const srtPath = outPath.replace(/\.(mp4|mkv)$/i, '.en.srt');
-    if (fs.existsSync(srtPath)) {
-      store.subtitles.push({
-        id: crypto.randomUUID(),
-        media_id: mediaId,
-        language: 'en',
-        label: 'English',
-        format: 'srt',
-        file_path: srtPath,
-      });
-    }
+  if (store.libraries.length !== prevLibCount || store.media.length !== prevMediaCount) {
+    saveStore(store);
   }
-  saveStore(store);
-
-  // Encode real playable video files in background without blocking HTTP startup
-  void (async () => {
-    for (const seed of INITIAL_REELS) {
-      const outPath = path.join(SAMPLE_MEDIA_DIR, seed.filename);
-      const imgPath = path.resolve(ROOT_DIR, seed.imageRel);
-      try {
-        await encodeSeedItem(seed, outPath, imgPath);
-        if (fs.existsSync(outPath)) {
-          const stat = fs.statSync(outPath);
-          const probe = await probeFile(outPath);
-          const latest = loadStore();
-          const rec = latest.media.find((m) => m.file_path === outPath);
-          if (rec && probe) {
-            const vStream = probe.streams?.find((s: { codec_type: string }) => s.codec_type === 'video');
-            const aStream = probe.streams?.find((s: { codec_type: string }) => s.codec_type === 'audio');
-            rec.file_size = stat.size;
-            rec.video_codec = (vStream?.codec_name || 'h264').toLowerCase();
-            rec.audio_codec = (aStream?.codec_name || 'aac').toLowerCase();
-            rec.width = vStream?.width || 960;
-            rec.height = vStream?.height || 540;
-            rec.bitrate = Number(probe.format?.bit_rate || 420000);
-            rec.duration = Number(probe.format?.duration || 8);
-            saveStore(latest);
-          }
-        }
-      } catch {
-        // continue
-      }
-    }
-  })();
+  if (fs.existsSync(demoDir)) {
+    fs.rmSync(demoDir, { recursive: true, force: true });
+  }
 }
 
 async function scanDirectoryIntoStore(store: StoreData, lib: LibraryRecord): Promise<number> {
@@ -1091,7 +880,7 @@ async function fetchTVMazeHomeDiscovery(): Promise<TVMazeDiscoveryCache> {
 async function startServer() {
   const store = loadStore();
   hwAccelCache = await detectHWAccel();
-  await seedRealMediaLibrary(store);
+  purgeLegacyDemoData(store);
 
   const app = express();
   app.use(express.json());

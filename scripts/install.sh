@@ -6,7 +6,7 @@ REPO_NAME="${KINO_REPO_NAME:-kino}"
 INSTALL_DIR="${KINO_INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="kino"
 
-log() { printf "\033[1;33m[kino]\033[0m %s\n" "$1"; }
+log() { printf "\033[1;35m[kino]\033[0m %s\n" "$1"; }
 err() { printf "\033[1;31m[error]\033[0m %s\n" "$1" >&2; exit 1; }
 
 detect_platform() {
@@ -31,13 +31,13 @@ install_dependencies() {
   if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
     log "ffmpeg/ffprobe not found. Attempting to install..."
     if [[ "$OS" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
-      brew install ffmpeg
+      brew install ffmpeg || true
     elif command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg || true
     elif command -v dnf >/dev/null 2>&1; then
-      sudo dnf install -y ffmpeg
+      sudo dnf install -y ffmpeg || true
     elif command -v pacman >/dev/null 2>&1; then
-      sudo pacman -Sy --noconfirm ffmpeg
+      sudo pacman -Sy --noconfirm ffmpeg || true
     else
       log "Warning: please install ffmpeg manually for metadata probing and transcoding."
     fi
@@ -58,21 +58,107 @@ install_dependencies() {
   fi
 }
 
-download_and_verify() {
-  local api_url tag asset_name base_url tmp_dir sha_cmd expected actual
-  api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
-  log "Fetching latest release metadata from ${REPO_OWNER}/${REPO_NAME}..."
-  tag="$(curl -fsSL "$api_url" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
-  [[ -n "$tag" ]] || err "Unable to resolve latest release tag from GitHub."
+install_binary() {
+  local src_bin="$1"
+  chmod 0755 "$src_bin"
+  if [[ -w "$INSTALL_DIR" ]]; then
+    mv "$src_bin" "${INSTALL_DIR}/${BINARY_NAME}"
+  else
+    sudo mv "$src_bin" "${INSTALL_DIR}/${BINARY_NAME}"
+  fi
+}
 
-  asset_name="kino-${OS}-${ARCH}"
-  base_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}"
+build_from_source() {
+  local tmp_dir="$1"
+  local repo_url="https://github.com/${REPO_OWNER}/${REPO_NAME}.git"
+
+  if ! command -v git >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      sudo apt-get update -qq && sudo apt-get install -y -qq git
+    elif [[ "$OS" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
+      brew install git
+    else
+      err "git is required to build Kino from source."
+    fi
+  fi
+
+  if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    log "Node.js / npm not found. Installing..."
+    if [[ "$OS" == "darwin" ]] && command -v brew >/dev/null 2>&1; then
+      brew install node
+    elif command -v apt-get >/dev/null 2>&1; then
+      sudo apt-get update -qq && sudo apt-get install -y -qq nodejs npm
+    else
+      err "Node.js 20+ and npm are required to build the Kino web UI."
+    fi
+  fi
+
+  if ! command -v go >/dev/null 2>&1; then
+    log "Go toolchain not found. Installing Go 1.23.6..."
+    local go_tar="go1.23.6.${OS}-${ARCH}.tar.gz"
+    curl -fsSL "https://go.dev/dl/${go_tar}" -o "${tmp_dir}/${go_tar}"
+    tar -C "$tmp_dir" -xzf "${tmp_dir}/${go_tar}"
+    export PATH="${tmp_dir}/go/bin:${PATH}"
+  fi
+
+  log "Cloning ${REPO_OWNER}/${REPO_NAME} (main)..."
+  git clone --depth 1 "$repo_url" "${tmp_dir}/src"
+
+  log "Building web frontend..."
+  (
+    cd "${tmp_dir}/src"
+    npm ci --no-audit --no-fund
+    npm run build
+    rm -rf web/dist
+    cp -r dist web/dist
+  )
+
+  log "Compiling Kino static binary..."
+  (
+    cd "${tmp_dir}/src"
+    local commit_hash
+    commit_hash="$(git rev-parse --short HEAD 2>/dev/null || echo 'main')"
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags="-s -w -X github.com/${REPO_OWNER}/${REPO_NAME}/internal/config.Version=main -X github.com/${REPO_OWNER}/${REPO_NAME}/internal/config.Commit=${commit_hash}" \
+      -o "${tmp_dir}/${BINARY_NAME}" ./cmd/kino
+  )
+
+  install_binary "${tmp_dir}/${BINARY_NAME}"
+  log "Built and installed Kino from source to ${INSTALL_DIR}/${BINARY_NAME}"
+}
+
+download_and_verify() {
+  local api_url resp http_code body tag asset_name base_url tmp_dir expected actual
+  api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' EXIT
 
+  log "Checking GitHub Releases for ${REPO_OWNER}/${REPO_NAME}..."
+  resp="$(curl -sS -w "\n%{http_code}" "$api_url" || true)"
+  http_code="$(printf '%s\n' "$resp" | tail -n1)"
+  body="$(printf '%s\n' "$resp" | sed '$d')"
+
+  tag=""
+  if [[ "$http_code" == "200" ]]; then
+    tag="$(printf '%s' "$body" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+  fi
+
+  if [[ -z "$tag" ]]; then
+    log "No published GitHub Release found yet (HTTP ${http_code}). Falling back to building directly from source..."
+    build_from_source "$tmp_dir"
+    return
+  fi
+
+  asset_name="kino-${OS}-${ARCH}"
+  base_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}"
+
   log "Downloading ${asset_name} (${tag})..."
-  curl -fsSL "${base_url}/${asset_name}" -o "${tmp_dir}/${BINARY_NAME}"
-  curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+  if ! curl -fsSL "${base_url}/${asset_name}" -o "${tmp_dir}/${BINARY_NAME}" || \
+     ! curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"; then
+    log "Release asset ${asset_name} unavailable. Building directly from source..."
+    build_from_source "$tmp_dir"
+    return
+  fi
 
   expected="$(grep -E "[[:space:]]\*?${asset_name}$" "${tmp_dir}/checksums.txt" | awk '{print $1}')"
   [[ -n "$expected" ]] || err "Checksum missing for ${asset_name}."
@@ -84,13 +170,7 @@ download_and_verify() {
   fi
 
   [[ "$actual" == "$expected" ]] || err "SHA256 verification failed! Expected ${expected}, got ${actual}."
-  chmod 0755 "${tmp_dir}/${BINARY_NAME}"
-
-  if [[ -w "$INSTALL_DIR" ]]; then
-    mv "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
-  else
-    sudo mv "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
-  fi
+  install_binary "${tmp_dir}/${BINARY_NAME}"
   log "Installed Kino ${tag} to ${INSTALL_DIR}/${BINARY_NAME}"
 }
 

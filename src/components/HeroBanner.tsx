@@ -131,14 +131,14 @@ export function HeroBanner({
                   <Info className="w-4 h-4" />
                   <span>{t.details}</span>
                 </button>
-                {(matchingLocal || libraryItems[0]) && (
+                {matchingLocal && (
                   <button
                     type="button"
-                    onClick={() => onPlayLibrary(matchingLocal || libraryItems[0])}
+                    onClick={() => onPlayLibrary(matchingLocal)}
                     className="inline-flex items-center gap-2 rounded-full kino-glass border border-white/15 hover:border-white/35 text-white font-medium text-xs sm:text-sm px-5 py-3 transition-all whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5 fill-white" />
-                    <span>{matchingLocal ? t.play : 'Video.js v10'}</span>
+                    <span>{t.play}</span>
                   </button>
                 )}
               </>
